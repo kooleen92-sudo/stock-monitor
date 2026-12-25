@@ -24,7 +24,7 @@ import yaml
 EXIT_OK = 0
 EXIT_LOCK_BUSY = 2
 EXIT_EMAIL_FAILED = 3
-MAX_PRICE_REFERENCE_DEVIATION = 0.25  # 跨源与最近历史收盘价最大允许相对偏差（25%，兼顾涨跌停与跨日波动）
+MAX_PRICE_REFERENCE_DEVIATION = 0.15  # 跨源与最近历史收盘价最大允许相对偏差（15%：A股主板涨跌停±10%，预留5%兼容除权除息与跨日波动）
 DEFAULT_SMTP_TIMEOUT_SECONDS = 15
 
 
@@ -55,6 +55,7 @@ class IndexThermometer:
     div_updated_at: Optional[str] = None
     pe_is_cached: bool = False
     div_is_cached: bool = False
+    data_date: Optional[str] = None
 
 
 class ConfigError(Exception):
@@ -138,6 +139,95 @@ def load_email_state(state_path: Path) -> dict:
 def save_email_state(state_path: Path, state: dict) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def should_skip_email_for_state(
+    state: dict,
+    fingerprint: str,
+    force_email: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """
+    校验发信幂等状态：
+    - 若上一轮同指纹已标记 sent，跳过重发；
+    - 若上一轮同指纹停留在 pending（可能发信后立刻崩溃），为防重复发送同样跳过并给出明确提示（--force-email 可强制重发）。
+    """
+    if force_email:
+        return False, None
+    if state.get("last_sent_fingerprint") == fingerprint:
+        return True, f"sent ({fingerprint})"
+    if state.get("status") == "pending" and state.get("pending_fingerprint") == fingerprint:
+        return True, f"pending_interrupted ({fingerprint})"
+    return False, None
+
+
+def mark_email_pending(
+    state_path: Path,
+    existing_state: dict,
+    fingerprint: str,
+    report_date: str,
+    strategy_mode: str,
+    candidate_codes: list[str],
+) -> dict:
+    updated = dict(existing_state)
+    updated.update(
+        {
+            "status": "pending",
+            "pending_fingerprint": fingerprint,
+            "pending_started_at": datetime.now().isoformat(timespec="seconds"),
+            "report_date": report_date,
+            "strategy_mode": strategy_mode,
+            "candidates": sorted(candidate_codes),
+            "candidate_count": len(candidate_codes),
+        }
+    )
+    save_email_state(state_path, updated)
+    return updated
+
+
+def mark_email_sent(
+    state_path: Path,
+    existing_state: dict,
+    fingerprint: str,
+    report_date: str,
+    strategy_mode: str,
+    candidate_codes: list[str],
+) -> dict:
+    updated = dict(existing_state)
+    updated.update(
+        {
+            "status": "sent",
+            "last_sent_fingerprint": fingerprint,
+            "pending_fingerprint": None,
+            "last_error": None,
+            "report_date": report_date,
+            "strategy_mode": strategy_mode,
+            "candidates": sorted(candidate_codes),
+            "candidate_count": len(candidate_codes),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    )
+    save_email_state(state_path, updated)
+    return updated
+
+
+def mark_email_failed(
+    state_path: Path,
+    existing_state: dict,
+    fingerprint: str,
+    error_text: str,
+) -> dict:
+    updated = dict(existing_state)
+    updated.update(
+        {
+            "status": "failed",
+            "failed_fingerprint": fingerprint,
+            "pending_fingerprint": None,
+            "last_error": error_text,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+    )
+    save_email_state(state_path, updated)
+    return updated
 
 
 logger = logging.getLogger(__name__)
@@ -451,6 +541,7 @@ def resolve_symbols(
         if stock_basic is not None and not stock_basic.empty
         else None
     )
+    unverified_explicit_count = 0
 
     for display_name, explicit_code, source_line in pool_rows:
         if explicit_code:
@@ -460,6 +551,8 @@ def resolve_symbols(
                 logger.warning(msg)
                 warnings.append(msg)
                 continue
+            if by_code is None:
+                unverified_explicit_count += 1
             official_name = (
                 str(by_code.loc[explicit_code, "display_name"]).strip()
                 if by_code is not None and explicit_code in by_code.index
@@ -512,6 +605,11 @@ def resolve_symbols(
         seen_codes[matched_code] = record
         resolved.append(record)
 
+    if by_code is None and unverified_explicit_count > 0:
+        msg = f"本轮未做代码名称一致性校验：基础代码表拉取失败，{unverified_explicit_count} 只带代码标的已按股票池配置直接解析"
+        logger.warning(msg)
+        warnings.append(msg)
+
     return resolved, warnings
 
 
@@ -553,8 +651,15 @@ def extract_value_column(frame: pd.DataFrame, indicator: str) -> str:
     raise RuntimeError(f"Unable to find value column for {indicator}: {list(frame.columns)}")
 
 
-def fetch_indicator_history(symbol_code: str, indicator: str) -> pd.DataFrame:
+def fetch_indicator_history(
+    symbol_code: str,
+    indicator: str,
+    lookback_years: int = 10,
+    warnings_out: Optional[list[str]] = None,
+    ref_today: Optional[date] = None,
+) -> pd.DataFrame:
     frame = None
+    used_fallback_all = False
     for period in ("近十年", "全部"):
         try:
             candidate = ak.stock_zh_valuation_baidu(symbol=symbol_code, indicator=indicator, period=period)
@@ -566,9 +671,12 @@ def fetch_indicator_history(symbol_code: str, indicator: str) -> pd.DataFrame:
             continue
         if candidate is not None and not candidate.empty:
             frame = candidate
+            used_fallback_all = (period == "全部")
             break
     if frame is None or frame.empty:
         logger.warning("Empty valuation history for %s %s", symbol_code, indicator)
+        if warnings_out is not None:
+            warnings_out.append(f"估值历史拉取失败：{symbol_code} {indicator} 近十年与全量接口均无数据（将沿用已有缓存或标为缺失）")
         return pd.DataFrame(columns=["symbol_code", "trade_date", "value"])
 
     try:
@@ -581,6 +689,19 @@ def fetch_indicator_history(symbol_code: str, indicator: str) -> pd.DataFrame:
         normalized["symbol_code"] = symbol_code
         normalized = normalized.dropna(subset=["trade_date"])
         normalized = normalized.drop_duplicates(subset=["symbol_code", "trade_date"])
+
+        # 入库前按回看年限截断，避免全量兜底把远超回看窗口的历史旧数据写入缓存库
+        today = ref_today or date.today()
+        cutoff_date = (today - timedelta(days=lookback_years * 365 + 31)).strftime("%Y%m%d")
+        before_count = len(normalized)
+        normalized = normalized[normalized["trade_date"] >= cutoff_date].copy()
+        trimmed_count = before_count - len(normalized)
+        if used_fallback_all:
+            trim_note = f"，已截断 {trimmed_count} 条超期旧数据" if trimmed_count > 0 else ""
+            msg = f"估值历史兜底：{symbol_code} {indicator} 近十年接口未返回数据，已改拉全量接口（保留近 {lookback_years} 年窗口{trim_note}）"
+            logger.info(msg)
+            if warnings_out is not None:
+                warnings_out.append(msg)
         return normalized[["symbol_code", "trade_date", "value"]]
     except Exception as exc:
         logger.exception("Failed to normalize valuation history for %s %s: %s", symbol_code, indicator, exc)
@@ -666,7 +787,10 @@ def is_price_within_reference(
     return abs(price - ref_price) / ref_price <= max_deviation
 
 
-def fetch_recent_reference_close(symbol_code: str) -> tuple[Optional[float], Optional[str], Optional[str]]:
+def fetch_recent_reference_close(
+    symbol_code: str,
+    warnings_out: Optional[list[str]] = None,
+) -> tuple[Optional[float], Optional[str], Optional[str]]:
     start_date = (date.today() - timedelta(days=20)).strftime("%Y%m%d")
     end_date = date.today().strftime("%Y%m%d")
 
@@ -703,6 +827,10 @@ def fetch_recent_reference_close(symbol_code: str) -> tuple[Optional[float], Opt
                             price,
                             trade_date,
                         )
+                        if warnings_out is not None:
+                            warnings_out.append(
+                                f"现价偏差丢弃：{symbol_code} 腾讯日线最新收盘价 {price:.2f} 较前日 {prev_price:.2f} 偏差超 {MAX_PRICE_REFERENCE_DEVIATION:.0%}，已丢弃"
+                            )
                         sane = False
             if sane and price is not None and price > 0 and trade_date:
                 return float(price), trade_date, "tencent"
@@ -735,6 +863,10 @@ def fetch_recent_reference_close(symbol_code: str) -> tuple[Optional[float], Opt
                             price,
                             trade_date,
                         )
+                        if warnings_out is not None:
+                            warnings_out.append(
+                                f"现价偏差丢弃：{symbol_code} 东财日线最新收盘价 {price:.2f} 较前日 {prev_price:.2f} 偏差超 {MAX_PRICE_REFERENCE_DEVIATION:.0%}，已丢弃"
+                            )
                         sane = False
             if sane and price is not None and price > 0 and trade_date:
                 return float(price), trade_date, "eastmoney"
@@ -746,15 +878,18 @@ def fetch_current_price(
     symbol_code: str,
     batch_quotes: Optional[dict[str, tuple[float, str]]] = None,
     fallback_ref_price: Optional[float] = None,
+    warnings_out: Optional[list[str]] = None,
 ) -> tuple[Optional[float], Optional[str], str]:
-    hist_price, hist_date, hist_source = fetch_recent_reference_close(symbol_code)
+    hist_price, hist_date, hist_source = fetch_recent_reference_close(symbol_code, warnings_out=warnings_out)
     ref_price = hist_price if hist_price is not None else fallback_ref_price
 
-    # 1. 首选新浪批量实时行情（严格校验非空日期 + 与历史参考收盘价偏差 <= 25%）
+    # 1. 首选新浪批量实时行情（严格校验非空日期 + 与历史参考收盘价偏差 <= MAX_PRICE_REFERENCE_DEVIATION）
     if batch_quotes and symbol_code in batch_quotes:
         sina_price, sina_date = batch_quotes[symbol_code]
         if not sina_date:
             logger.warning("Sina quote missing trade date for %s, discarded", symbol_code)
+            if warnings_out is not None:
+                warnings_out.append(f"现价日期缺失：{symbol_code} 新浪行情缺少交易日期，已丢弃并回退")
         elif not is_price_within_reference(float(sina_price), ref_price, MAX_PRICE_REFERENCE_DEVIATION):
             logger.warning(
                 "Cross-source price deviation > %.0f%% for %s: sina=%.2f vs ref=%.2f, discarding sina quote",
@@ -763,6 +898,10 @@ def fetch_current_price(
                 sina_price,
                 ref_price or 0.0,
             )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"现价偏差丢弃：{symbol_code} 新浪现价 {sina_price:.2f} 与参考价 {ref_price:.2f} 偏差超 {MAX_PRICE_REFERENCE_DEVIATION:.0%}，已丢弃并回退"
+                )
         else:
             logger.info(
                 "Price for %s: %.2f (date=%s, source=sina, ref=%s)",
@@ -784,6 +923,10 @@ def fetch_current_price(
                 hist_price,
                 fallback_ref_price or 0.0,
             )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"现价偏差丢弃：{symbol_code} {hist_source} 收盘价 {hist_price:.2f} 与缓存参考价 {fallback_ref_price:.2f} 偏差超 {MAX_PRICE_REFERENCE_DEVIATION:.0%}，已丢弃"
+                )
         else:
             logger.info("Price for %s: %.2f (date=%s, source=%s)", symbol_code, hist_price, hist_date, hist_source)
             return float(hist_price), hist_date, str(hist_source or "hist")
@@ -792,12 +935,55 @@ def fetch_current_price(
     return None, None, "none"
 
 
+def fetch_eastmoney_industry_map(symbol_codes: list[str]) -> dict[str, str]:
+    """
+    通过东财数据中心 RPT_F10_BASIC_ORGINFO 批量获取股票所属行业（较 push2 更稳定，海外云 IP 亦可用）。
+    """
+    if not symbol_codes:
+        return {}
+    result: dict[str, str] = {}
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    chunk_size = 50
+    for start in range(0, len(symbol_codes), chunk_size):
+        chunk = symbol_codes[start : start + chunk_size]
+        in_clause = ",".join(f'"{code}"' for code in chunk)
+        params = {
+            "reportName": "RPT_F10_BASIC_ORGINFO",
+            "columns": "SECURITY_CODE,EM2016,INDUSTRYCSRC1",
+            "filter": f"(SECURITY_CODE in ({in_clause}))",
+            "pageSize": str(chunk_size),
+            "pageNumber": "1",
+            "source": "WEB",
+            "client": "WEB",
+        }
+        try:
+            resp = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            resp.raise_for_status()
+            items = (resp.json().get("result") or {}).get("data") or []
+            for item in items:
+                code = normalize_symbol_code(item.get("SECURITY_CODE", ""))
+                ind = str(item.get("EM2016") or item.get("INDUSTRYCSRC1") or "").strip()
+                if code and ind:
+                    result[code] = ind
+        except Exception as exc:
+            logger.warning("Eastmoney datacenter batch industry fetch failed for %d symbols: %s", len(chunk), exc)
+    return result
+
+
 def fetch_industry(symbol_code: str) -> Optional[str]:
+    # 1. 首选东财数据中心 RPT_F10_BASIC_ORGINFO
+    batch = fetch_eastmoney_industry_map([symbol_code])
+    if symbol_code in batch:
+        return batch[symbol_code]
+
+    # 2. 兜底 AkShare stock_individual_info_em（push2 节点在某些网络下易断开）
     try:
         frame = ak.stock_individual_info_em(symbol=symbol_code)
-    except Exception:
+    except Exception as exc:
+        logger.warning("stock_individual_info_em failed for %s: %s", symbol_code, exc)
         return None
     if frame is None or frame.empty or not {"item", "value"}.issubset(frame.columns):
+        logger.warning("stock_individual_info_em returned empty/unexpected columns for %s", symbol_code)
         return None
 
     info_map = dict(zip(frame["item"].astype(str), frame["value"]))
@@ -805,6 +991,7 @@ def fetch_industry(symbol_code: str) -> Optional[str]:
         industry = str(info_map.get(key, "")).strip()
         if industry:
             return industry
+    logger.warning("Industry field empty in stock_individual_info_em for %s", symbol_code)
     return None
 
 
@@ -1026,9 +1213,18 @@ def upsert_symbol_snapshot(
     conn.commit()
 
 
-def sync_symbol_history(conn: sqlite3.Connection, symbol_code: str) -> int:
-    pe_frame = fetch_indicator_history(symbol_code, "市盈率(TTM)").rename(columns={"value": "pe_ttm"})
-    pb_frame = fetch_indicator_history(symbol_code, "市净率").rename(columns={"value": "pb"})
+def sync_symbol_history(
+    conn: sqlite3.Connection,
+    symbol_code: str,
+    lookback_years: int = 10,
+    warnings_out: Optional[list[str]] = None,
+) -> int:
+    pe_frame = fetch_indicator_history(
+        symbol_code, "市盈率(TTM)", lookback_years=lookback_years, warnings_out=warnings_out
+    ).rename(columns={"value": "pe_ttm"})
+    pb_frame = fetch_indicator_history(
+        symbol_code, "市净率", lookback_years=lookback_years, warnings_out=warnings_out
+    ).rename(columns={"value": "pb"})
 
     merged = pd.merge(pe_frame, pb_frame, on=["symbol_code", "trade_date"], how="outer")
     if merged.empty:
@@ -1234,23 +1430,27 @@ def compute_ttm_dps_from_records(
     records: list[tuple],
     ref_date: pd.Timestamp,
     window_days: int = 410,
+    warnings_out: Optional[list[str]] = None,
+    symbol_label: str = "",
 ) -> Optional[float]:
     """
     基于按 event_date 升序排列的分红记录计算近 window_days（默认 410 天）已实施每股分红：
     - 严格窗口：无记录时直接返回 None（无 550 天超期兜底）；
     - 同事件去重：按 (完整报告期 YYYY-MM-DD, plan_type) 去重修订记录，不误合并同日同额不同事件；
     - 跨年同季度常规分红去重：regular 类型按 (MM-DD, "regular") 保留窗口内最新年份一期；special 特别分红独立保留；
-    - 缺报告期记录：按 record_uid 区分同日同额事件，仅当与任意已保留 regular 记录间隔 320~410 天时视作跨年同批次重复并跳过。
+    - 缺报告期记录：按 record_uid 区分同日同额事件；若同日同额且缺少可区分标识（uid 为空或重复），保留两笔不静默误合并并记录警告；
+      仅当与任意已保留 regular 记录间隔 320~410 天时视作跨年同批次重复并跳过。
     兼容 3 元组 (event_date, report_date_str, dps) 与 5 元组 (event_date, report_date_str, plan_type, dps, record_uid)。
     """
     normalized: list[tuple[pd.Timestamp, Optional[str], str, float, str]] = []
     for idx, rec in enumerate(records):
         if len(rec) == 3:
             ev_dt, rep_key, dps_val = rec
-            normalized.append((pd.Timestamp(ev_dt), rep_key, "regular", float(dps_val), f"legacy_{idx}"))
+            normalized.append((pd.Timestamp(ev_dt), rep_key, "regular", float(dps_val), ""))
         else:
             ev_dt, rep_key, p_type, dps_val, uid = rec
-            normalized.append((pd.Timestamp(ev_dt), rep_key, str(p_type or "regular"), float(dps_val), str(uid)))
+            uid_str = "" if uid is None or (isinstance(uid, float) and math.isnan(uid)) else str(uid).strip()
+            normalized.append((pd.Timestamp(ev_dt), rep_key, str(p_type or "regular"), float(dps_val), uid_str))
 
     cutoff = ref_date - pd.Timedelta(days=window_days)
     window = [r for r in normalized if cutoff <= r[0] <= ref_date]
@@ -1259,10 +1459,11 @@ def compute_ttm_dps_from_records(
 
     seen_event_keys: set[tuple[str, str]] = set()
     seen_regular_cycles: set[tuple[str, str]] = set()
+    seen_fallback_by_day_amt: dict[tuple[str, str, float], list[str]] = {}
     kept_regular_dates: list[pd.Timestamp] = []
     total_dps = 0.0
 
-    for ev_date, report_key, plan_type, dps, _uid in reversed(window):
+    for ev_date, report_key, plan_type, dps, uid in reversed(window):
         if dps <= 0:
             continue
         if report_key is not None:
@@ -1280,6 +1481,18 @@ def compute_ttm_dps_from_records(
         else:
             if plan_type == "regular" and any(320 <= (kept_dt - ev_date).days <= window_days for kept_dt in kept_regular_dates):
                 continue
+            day_amt_key = (ev_date.strftime("%Y-%m-%d"), plan_type, round(dps, 6))
+            prev_uids = seen_fallback_by_day_amt.get(day_amt_key, [])
+            if prev_uids and ((not uid) or (uid in prev_uids)):
+                prefix = f"{symbol_label} " if symbol_label else ""
+                msg = (
+                    f"分红去重提醒：{prefix}{day_amt_key[0]} 存在多笔同日同额({dps:.4f}元)且缺报告期/唯一标识的分红记录，"
+                    "为避免误合并已全部保留，请人工核对"
+                )
+                logger.warning(msg)
+                if warnings_out is not None and msg not in warnings_out:
+                    warnings_out.append(msg)
+            seen_fallback_by_day_amt.setdefault(day_amt_key, []).append(uid)
             if plan_type == "regular":
                 kept_regular_dates.append(ev_date)
             total_dps += dps
@@ -1291,6 +1504,7 @@ def fetch_dividend_metrics(
     symbol_code: str,
     current_price: Optional[float],
     div_records: Optional[pd.DataFrame] = None,
+    warnings_out: Optional[list[str]] = None,
 ) -> tuple[Optional[float], Optional[float], Optional[str], Optional[int]]:
     if div_records is None:
         div_records = fetch_clean_dividend_records(symbol_code)
@@ -1314,7 +1528,9 @@ def fetch_dividend_metrics(
             check_year -= 1
 
     records = _records_df_to_tuples(div_records)
-    dividend_ttm = compute_ttm_dps_from_records(records, pd.Timestamp(date.today()))
+    dividend_ttm = compute_ttm_dps_from_records(
+        records, pd.Timestamp(date.today()), warnings_out=warnings_out, symbol_label=symbol_code
+    )
     if dividend_ttm is None or dividend_ttm <= 0 or current_price is None or current_price <= 0:
         return None, dividend_ttm, latest_date, consecutive_years
 
@@ -1430,6 +1646,104 @@ def fetch_dividend_yield_percentile(
         return None, None, None, None, 0, 0.0
 
 
+def _resolve_ak_csindex_func(new_name: str, old_name: str):
+    """
+    AkShare 1.20.44 起将中证指数接口从 stock_zh_index_*_csindex 更名为 index_*_csindex。
+    优先使用新函数名，兼容旧版本自动回退旧函数名。
+    """
+    func = getattr(ak, new_name, None)
+    if callable(func):
+        return func, new_name
+    func = getattr(ak, old_name, None)
+    if callable(func):
+        return func, old_name
+    return None, new_name
+
+
+def _pick_first_column(columns: list[str], candidates: list[str]) -> Optional[str]:
+    col_set = {str(c): c for c in columns}
+    for cand in candidates:
+        if cand in col_set:
+            return col_set[cand]
+    return None
+
+
+def parse_csindex_hist_df(
+    hist: Optional[pd.DataFrame],
+) -> tuple[Optional[float], Optional[float], Optional[float], Optional[str]]:
+    """
+    解析中证指数历史行情 DataFrame（兼容 AkShare 新旧列名与升/降序日期），
+    返回: (close_price, pe_ttm, pe_percentile, data_date_yyyy_mm_dd)
+    """
+    if hist is None or hist.empty:
+        return None, None, None, None
+
+    cols = list(hist.columns)
+    date_col = _pick_first_column(cols, ["日期", "交易日期", "date", "trade_date"])
+    close_col = _pick_first_column(cols, ["收盘", "收盘点位", "收盘价", "close"])
+    pe_col = _pick_first_column(cols, ["滚动市盈率", "市盈率TTM", "市盈率(TTM)", "市盈率", "pe_ttm"])
+
+    working = hist.copy()
+    data_date: Optional[str] = None
+    if date_col is not None:
+        working["_parsed_dt"] = pd.to_datetime(working[date_col], errors="coerce")
+        working = working.dropna(subset=["_parsed_dt"]).sort_values("_parsed_dt").reset_index(drop=True)
+        if not working.empty:
+            data_date = working["_parsed_dt"].iloc[-1].strftime("%Y-%m-%d")
+
+    close_price = None
+    if close_col is not None:
+        close_series = pd.to_numeric(working[close_col], errors="coerce").dropna()
+        if not close_series.empty:
+            close_price = float(close_series.iloc[-1])
+
+    pe_ttm = None
+    pe_pct = None
+    if pe_col is not None:
+        pe_series = pd.to_numeric(working[pe_col], errors="coerce").dropna()
+        pe_pos = pe_series[pe_series > 0]
+        if not pe_series.empty:
+            latest_pe = float(pe_series.iloc[-1])
+            if latest_pe > 0 and not pe_pos.empty:
+                pe_ttm = latest_pe
+                pe_pct = float((pe_pos <= pe_ttm).mean())
+
+    return close_price, pe_ttm, pe_pct, data_date
+
+
+def parse_csindex_value_df(
+    val_df: Optional[pd.DataFrame],
+) -> tuple[Optional[float], Optional[str]]:
+    """
+    解析中证指数估值 DataFrame（兼容 AkShare 新旧列名，按日期升序后取最新一条），
+    返回: (dividend_yield_decimal, data_date_yyyy_mm_dd)
+    """
+    if val_df is None or val_df.empty:
+        return None, None
+
+    cols = list(val_df.columns)
+    date_col = _pick_first_column(cols, ["日期", "交易日期", "date", "trade_date"])
+    working = val_df.copy()
+    data_date: Optional[str] = None
+    if date_col is not None:
+        working["_parsed_dt"] = pd.to_datetime(working[date_col], errors="coerce")
+        working = working.dropna(subset=["_parsed_dt"]).sort_values("_parsed_dt").reset_index(drop=True)
+        if not working.empty:
+            data_date = working["_parsed_dt"].iloc[-1].strftime("%Y-%m-%d")
+
+    if working.empty:
+        return None, data_date
+
+    for div_col in ["股息率2", "股息率1", "股息率", "dividend_yield"]:
+        if div_col in working.columns:
+            series = pd.to_numeric(working[div_col], errors="coerce").dropna()
+            if not series.empty:
+                val = safe_float(series.iloc[-1])
+                if val is not None and val > 0:
+                    return (val / 100.0 if val > 0.5 else val), data_date
+    return None, data_date
+
+
 def merge_index_thermometer_fields(
     index_code: str,
     index_name: str,
@@ -1439,6 +1753,7 @@ def merge_index_thermometer_fields(
     live_div: Optional[float],
     cached_row: Optional[tuple],
     now_iso: str,
+    data_date: Optional[str] = None,
 ) -> tuple[IndexThermometer, bool, tuple]:
     """
     逐字段合并指数水温计数据：新值为空时保留旧好缓存与原字段时间戳，绝不把好缓存覆盖成空。
@@ -1543,13 +1858,20 @@ def merge_index_thermometer_fields(
         div_updated_at=div_ts,
         pe_is_cached=pe_is_cached,
         div_is_cached=div_is_cached,
+        data_date=data_date,
     )
     return thermometer, any_live, upsert_tuple
 
 
-def fetch_index_thermometer(conn: sqlite3.Connection, index_code: str, index_name: str) -> IndexThermometer:
+def fetch_index_thermometer(
+    conn: sqlite3.Connection,
+    index_code: str,
+    index_name: str,
+    warnings_out: Optional[list[str]] = None,
+) -> IndexThermometer:
     """
     抓取中证指数(如中证红利000922、沪深300 000300)并按字段合并缓存，避免部分字段缺失覆盖好缓存。
+    兼容 AkShare 1.20.44+ 更名后的 index_hist_csindex / index_value_csindex 与旧版接口名。
     """
     now = datetime.now().isoformat(timespec="seconds")
     cached_row = conn.execute(
@@ -1565,38 +1887,47 @@ def fetch_index_thermometer(conn: sqlite3.Connection, index_code: str, index_nam
     pe_ttm = None
     pe_pct = None
     div_yield = None
+    hist_date = None
+    val_date = None
 
-    try:
-        start_date = (date.today() - timedelta(days=3650 + 10)).strftime("%Y%m%d")
-        end_date = date.today().strftime("%Y%m%d")
-        hist = ak.stock_zh_index_hist_csindex(symbol=index_code, start_date=start_date, end_date=end_date)
-        if hist is not None and not hist.empty and "滚动市盈率" in hist.columns:
-            pe_clean = pd.to_numeric(hist["滚动市盈率"], errors="coerce").dropna()
-            if not pe_clean.empty:
-                pe_ttm = float(pe_clean.iloc[-1])
-                pe_pct = float((pe_clean <= pe_ttm).mean())
-        if hist is not None and not hist.empty and "收盘" in hist.columns:
-            close_series = pd.to_numeric(hist["收盘"], errors="coerce").dropna()
-            if not close_series.empty:
-                close_price = float(close_series.iloc[-1])
-    except Exception as exc:
-        logger.warning("Failed to fetch CSIndex history for %s (%s): %s", index_code, index_name, exc)
+    hist_func, hist_func_name = _resolve_ak_csindex_func("index_hist_csindex", "stock_zh_index_hist_csindex")
+    if hist_func is None:
+        logger.warning("AkShare missing CSIndex history function for %s (%s)", index_code, index_name)
+    else:
+        try:
+            start_date = (date.today() - timedelta(days=3650 + 10)).strftime("%Y%m%d")
+            end_date = date.today().strftime("%Y%m%d")
+            hist = hist_func(symbol=index_code, start_date=start_date, end_date=end_date)
+            close_price, pe_ttm, pe_pct, hist_date = parse_csindex_hist_df(hist)
+        except Exception as exc:
+            logger.warning("Failed to fetch CSIndex history via %s for %s (%s): %s", hist_func_name, index_code, index_name, exc)
 
-    try:
-        val_df = ak.stock_zh_index_value_csindex(symbol=index_code)
-        if val_df is not None and not val_df.empty:
-            for div_col in ["股息率2", "股息率1"]:
-                if div_col in val_df.columns:
-                    val = safe_float(val_df.iloc[-1][div_col])
-                    if val is not None and val > 0:
-                        div_yield = val / 100.0
-                        break
-    except Exception as exc:
-        logger.warning("Failed to fetch CSIndex value for %s (%s): %s", index_code, index_name, exc)
+    val_func, val_func_name = _resolve_ak_csindex_func("index_value_csindex", "stock_zh_index_value_csindex")
+    if val_func is None:
+        logger.warning("AkShare missing CSIndex value function for %s (%s)", index_code, index_name)
+    else:
+        try:
+            val_df = val_func(symbol=index_code)
+            div_yield, val_date = parse_csindex_value_df(val_df)
+        except Exception as exc:
+            logger.warning("Failed to fetch CSIndex value via %s for %s (%s): %s", val_func_name, index_code, index_name, exc)
 
+    data_date = hist_date or val_date
     thermometer, any_live, upsert_tuple = merge_index_thermometer_fields(
-        index_code, index_name, close_price, pe_ttm, pe_pct, div_yield, cached_row, now
+        index_code, index_name, close_price, pe_ttm, pe_pct, div_yield, cached_row, now, data_date=data_date
     )
+    if warnings_out is not None:
+        if thermometer.temperature is None:
+            warnings_out.append(f"水温计缺失：{index_name}({index_code}) 历史估值数据拉取失败且无缓存，水温显示暂缺")
+        elif thermometer.pe_is_cached or thermometer.div_is_cached:
+            parts = []
+            if thermometer.pe_is_cached:
+                parts.append(f"PE沿用缓存({thermometer.pe_updated_at or '未知'})")
+            if thermometer.div_is_cached:
+                parts.append(f"股息率沿用缓存({thermometer.div_updated_at or '未知'})")
+            warnings_out.append(f"水温计降级：{index_name}({index_code}) {'、'.join(parts)}")
+        elif thermometer.dividend_yield is None:
+            warnings_out.append(f"水温计部分缺失：{index_name}({index_code}) 股息率拉取失败且无缓存")
     if any_live:
         conn.execute(
             """
@@ -1682,14 +2013,17 @@ def compute_target_entry_price(
     return None, "无法测算"
 
 
-def fetch_market_thermometers(conn: sqlite3.Connection) -> list[IndexThermometer]:
+def fetch_market_thermometers(
+    conn: sqlite3.Connection,
+    warnings_out: Optional[list[str]] = None,
+) -> list[IndexThermometer]:
     indices = [
         ("000922", "中证红利"),
         ("000300", "沪深300"),
     ]
     results = []
     for code, name in indices:
-        thermometer = fetch_index_thermometer(conn, code, name)
+        thermometer = fetch_index_thermometer(conn, code, name, warnings_out=warnings_out)
         results.append(thermometer)
     return results
 
@@ -1825,11 +2159,20 @@ def build_summary(
     threshold: float,
     dividend_threshold: float,
     strategy_mode: str,
+    warnings_out: Optional[list[str]] = None,
 ) -> pd.DataFrame:
     start_date = (date.today() - timedelta(days=lookback_years * 365 + 10)).strftime("%Y%m%d")
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows = []
-    batch_quotes = fetch_sina_quotes_map([s.symbol_code for s in symbols])
+    symbol_codes = [s.symbol_code for s in symbols]
+    batch_quotes = fetch_sina_quotes_map(symbol_codes)
+    batch_industries = fetch_eastmoney_industry_map(symbol_codes)
+
+    missing_industry_names: list[str] = []
+    cached_industry_names: list[str] = []
+    cached_price_names: list[str] = []
+    cached_div_names: list[str] = []
+    missing_hist_names: list[str] = []
 
     for symbol in symbols:
         (
@@ -1848,24 +2191,31 @@ def build_summary(
             cached_div_pct_span,
         ) = load_symbol_snapshot(conn, symbol.symbol_code)
 
-        live_industry = fetch_industry(symbol.symbol_code)
+        live_industry = batch_industries.get(symbol.symbol_code) or fetch_industry(symbol.symbol_code)
         industry = live_industry or cached_industry
+        if not live_industry and cached_industry:
+            cached_industry_names.append(f"{symbol.display_name}({symbol.symbol_code})")
+        elif not industry:
+            logger.warning("Industry data missing for %s (%s); primary indicator falls back to stock name keywords", symbol.display_name, symbol.symbol_code)
+            missing_industry_names.append(f"{symbol.display_name}({symbol.symbol_code})")
         primary_indicator = suggest_primary_indicator(symbol.display_name, industry)
 
         live_price, live_price_trade_date, price_source = fetch_current_price(
             symbol.symbol_code,
             batch_quotes=batch_quotes,
             fallback_ref_price=cached_price,
+            warnings_out=warnings_out,
         )
         price_from_cache = live_price is None
         if price_from_cache and cached_price is not None:
             logger.warning("Using cached price for %s: %.2f (date=%s)", symbol.symbol_code, cached_price, cached_price_trade_date)
+            cached_price_names.append(f"{symbol.display_name}({symbol.symbol_code})")
         current_price = live_price if live_price is not None else cached_price
         price_trade_date = live_price_trade_date if live_price is not None else cached_price_trade_date
 
         div_records = fetch_clean_dividend_records(symbol.symbol_code)
         _live_div_yield, live_dividend_ttm, live_div_updated_at, live_consec_years = fetch_dividend_metrics(
-            symbol.symbol_code, current_price, div_records=div_records
+            symbol.symbol_code, current_price, div_records=div_records, warnings_out=warnings_out
         )
         # 仅当本次分红接口为空时才回退缓存 TTM 分红；股息率始终按当前现价重新计算
         div_from_cache = False
@@ -1885,6 +2235,7 @@ def build_summary(
             if cached_dividend_ttm is not None:
                 div_from_cache = True
                 logger.warning("Using cached TTM dividend for %s: %.4f (updated=%s)", symbol.symbol_code, cached_dividend_ttm, cached_dividend_updated_at)
+                cached_div_names.append(f"{symbol.display_name}({symbol.symbol_code})")
 
         if dividend_ttm is not None and dividend_ttm > 0 and current_price is not None and current_price > 0:
             dividend_yield = float(dividend_ttm / current_price)
@@ -1962,6 +2313,7 @@ def build_summary(
         has_dividend_data = (dividend_ttm is not None) or (dividend_yield is not None)
         history = load_symbol_history(conn, symbol.symbol_code, start_date)
         if history.empty:
+            missing_hist_names.append(f"{symbol.display_name}({symbol.symbol_code})")
             primary_percentile = None
             dividend_ok = dividend_passes_threshold(dividend_yield, dividend_threshold)
             is_watch_candidate = False
@@ -2222,6 +2574,25 @@ def build_summary(
             }
         )
 
+    if warnings_out is not None:
+        if missing_industry_names:
+            sample_txt = "、".join(missing_industry_names[:5]) + (" 等" if len(missing_industry_names) > 5 else "")
+            warnings_out.append(
+                f"行业数据缺失：本轮 {len(missing_industry_names)} 只股票所属行业为空（{sample_txt}），主看指标仅按名称关键词判断"
+            )
+        if cached_industry_names:
+            sample_txt = "、".join(cached_industry_names[:5]) + (" 等" if len(cached_industry_names) > 5 else "")
+            warnings_out.append(f"行业沿用缓存：本轮 {len(cached_industry_names)} 只股票行业接口失败，已沿用历史缓存（{sample_txt}）")
+        if cached_price_names:
+            sample_txt = "、".join(cached_price_names[:5]) + (" 等" if len(cached_price_names) > 5 else "")
+            warnings_out.append(f"现价沿用缓存：本轮 {len(cached_price_names)} 只股票实时/日线现价不可用，已沿用缓存（{sample_txt}）")
+        if cached_div_names:
+            sample_txt = "、".join(cached_div_names[:5]) + (" 等" if len(cached_div_names) > 5 else "")
+            warnings_out.append(f"分红沿用缓存：本轮 {len(cached_div_names)} 只股票分红接口无数据，已沿用缓存 TTM 分红（{sample_txt}）")
+        if missing_hist_names:
+            sample_txt = "、".join(missing_hist_names[:5]) + (" 等" if len(missing_hist_names) > 5 else "")
+            warnings_out.append(f"估值历史缺失：本轮 {len(missing_hist_names)} 只股票无可用历史估值数据（{sample_txt}）")
+
     summary = pd.DataFrame(rows)
     if summary.empty:
         return summary
@@ -2254,6 +2625,21 @@ def format_metric(value: Optional[float]) -> str:
     return f"{value:.2f}"
 
 
+def _merge_run_warnings(
+    pool_warnings: Optional[list[str]] = None,
+    run_warnings: Optional[list[str]] = None,
+) -> tuple[list[str], bool]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    has_pool = bool(pool_warnings)
+    for item in (pool_warnings or []) + (run_warnings or []):
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            merged.append(text)
+    return merged, has_pool
+
+
 def save_reports(
     summary: pd.DataFrame,
     output_dir: Path,
@@ -2262,6 +2648,7 @@ def save_reports(
     strategy_mode: str,
     lookback_years: int = 10,
     pool_warnings: Optional[list[str]] = None,
+    run_warnings: Optional[list[str]] = None,
 ) -> tuple[Path, Path, Path]:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2375,12 +2762,18 @@ def save_reports(
         if col in display_df.columns:
             display_df[col] = display_df[col].map(format_metric)
 
+    all_warnings, has_pool_warnings = _merge_run_warnings(pool_warnings, run_warnings)
     warnings_html = ""
-    if pool_warnings:
-        items_html = "".join(f"<li>{html_lib.escape(w)}</li>" for w in pool_warnings)
+    if all_warnings:
+        warn_title = (
+            f"⚠️ 本轮运行警告（含股票池校验提醒，共 {len(all_warnings)} 条）："
+            if has_pool_warnings
+            else f"⚠️ 本轮运行警告（共 {len(all_warnings)} 条）："
+        )
+        items_html = "".join(f"<li>{html_lib.escape(w)}</li>" for w in all_warnings)
         warnings_html = f"""
         <div style="background: #fff8c5; border: 1px solid #d4a72c; padding: 10px 14px; margin: 10px 0; border-radius: 6px; color: #7a4f01;">
-          <b>⚠️ 股票池校验提醒（{len(pool_warnings)} 条）：</b>
+          <b>{warn_title}</b>
           <ul style="margin: 6px 0 0 18px; padding: 0;">{items_html}</ul>
         </div>
         """
@@ -2613,6 +3006,7 @@ def render_email_content(
     thermometers: Optional[list[IndexThermometer]] = None,
     image_path: Optional[Path] = None,
     pool_warnings: Optional[list[str]] = None,
+    run_warnings: Optional[list[str]] = None,
 ) -> tuple[str, str, str]:
     strategy_cfg = config.get("strategy") or {}
     alerts_cfg = config.get("alerts") or {}
@@ -2634,16 +3028,22 @@ def render_email_content(
         "-" * 48,
     ]
 
+    all_warnings, has_pool_warnings = _merge_run_warnings(pool_warnings, run_warnings)
     pool_warnings_html = ""
-    if pool_warnings:
-        text_lines.append(f"⚠️【股票池校验提醒（{len(pool_warnings)} 条）】")
-        for w in pool_warnings:
+    if all_warnings:
+        warn_title = (
+            f"本轮运行警告（含股票池校验提醒，共 {len(all_warnings)} 条）"
+            if has_pool_warnings
+            else f"本轮运行警告（共 {len(all_warnings)} 条）"
+        )
+        text_lines.append(f"⚠️【{warn_title}】")
+        for w in all_warnings:
             text_lines.append(f"   • {w}")
         text_lines.append("-" * 48)
-        items_html = "".join(f"<li>{html_lib.escape(w)}</li>" for w in pool_warnings)
+        items_html = "".join(f"<li>{html_lib.escape(w)}</li>" for w in all_warnings)
         pool_warnings_html = f"""
         <div style="background: #fff8c5; border: 1px solid #d4a72c; border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; font-size: 12px; color: #7a4f01; line-height: 1.6;">
-          <b>⚠️ 股票池校验提醒（{len(pool_warnings)} 条）：</b>
+          <b>⚠️ {warn_title}：</b>
           <ul style="margin: 4px 0 0 18px; padding: 0;">{items_html}</ul>
         </div>
         """
@@ -2655,6 +3055,7 @@ def render_email_content(
             pe_s = f"{t.pe_ttm:.2f}" if t.pe_ttm is not None else "—"
             pct_s = f"{t.pe_percentile:.1%}" if t.pe_percentile is not None else "—"
             div_s = f" ｜ 股息率: {t.dividend_yield:.2%}" if t.dividend_yield is not None else ""
+            date_s = f" ｜ 数据日: {t.data_date}" if t.data_date else ""
             cache_parts = []
             if t.pe_is_cached and t.pe_updated_at:
                 cache_parts.append(f"PE缓存于 {t.pe_updated_at}")
@@ -2663,7 +3064,7 @@ def render_email_content(
             if not cache_parts and t.is_cached and t.updated_at:
                 cache_parts.append(f"缓存于 {t.updated_at}")
             cache_s = f" ({'; '.join(cache_parts)})" if cache_parts else ""
-            text_lines.append(f"   • {t.index_name}({t.index_code}): 水温 {temp_s} 【{t.status_badge}】 (PE: {pe_s}, 近{lookback_years}年分位: {pct_s}{div_s}){cache_s}")
+            text_lines.append(f"   • {t.index_name}({t.index_code}): 水温 {temp_s} 【{t.status_badge}】 (PE: {pe_s}, 近{lookback_years}年分位: {pct_s}{div_s}{date_s}){cache_s}")
             text_lines.append(f"     指导建议: {t.guidance}")
         text_lines.append("-" * 48)
 
@@ -2675,6 +3076,11 @@ def render_email_content(
             pe_val_str = f"{t.pe_ttm:.2f}" if t.pe_ttm is not None else "—"
             pct_val_str = f"{t.pe_percentile:.1%}" if t.pe_percentile is not None else "—"
             div_val_str = f"{t.dividend_yield:.2%}" if t.dividend_yield is not None else "—"
+            date_note_html = (
+                f"<span style='font-size: 11px; color: #64748b; margin-left: 6px;'>数据日: {html_lib.escape(t.data_date)}</span>"
+                if t.data_date
+                else ""
+            )
             cache_parts = []
             if t.pe_is_cached:
                 cache_parts.append(f"PE缓存({t.pe_updated_at or '未知时间'})")
@@ -2697,7 +3103,7 @@ def render_email_content(
                 <span style="font-size: 13px; color: #586069;">PE: <b>{pe_val_str}</b> (近{lookback_years}年分位 <b>{pct_val_str}</b>)</span>
               </div>
               <div style="font-size: 13px; color: #444; margin-bottom: 6px;">
-                指数股息率：<b style="color: #28a745;">{div_val_str}</b>
+                指数股息率：<b style="color: #28a745;">{div_val_str}</b>{date_note_html}
               </div>
               <div style="font-size: 12px; color: #586069; line-height: 1.5; border-top: 1px dashed #e1e4e8; padding-top: 6px;">
                 🧭 <b>配置建议</b>：{html_lib.escape(t.guidance)}
@@ -3006,6 +3412,7 @@ def build_email_message(
     thermometers: Optional[list[IndexThermometer]] = None,
     image_path: Optional[Path] = None,
     pool_warnings: Optional[list[str]] = None,
+    run_warnings: Optional[list[str]] = None,
 ) -> EmailMessage:
     email_cfg = config.get("email") or {}
     required_keys = ["smtp_host", "smtp_port", "username", "password", "from_addr", "to_addrs"]
@@ -3014,7 +3421,13 @@ def build_email_message(
         raise ConfigError(f"Missing email config keys: {', '.join(missing)}")
 
     email_html, text_body, report_date = render_email_content(
-        config, summary, candidate_count, thermometers=thermometers, image_path=image_path, pool_warnings=pool_warnings
+        config,
+        summary,
+        candidate_count,
+        thermometers=thermometers,
+        image_path=image_path,
+        pool_warnings=pool_warnings,
+        run_warnings=run_warnings,
     )
 
     message = EmailMessage()
@@ -3046,33 +3459,47 @@ def build_email_message(
     return message
 
 
-def generate_long_image(html_content: str, output_path: Path) -> Optional[Path]:
+def generate_long_image_with_reason(html_content: str, output_path: Path) -> tuple[Optional[Path], Optional[str]]:
     """
-    使用 Playwright 将 HTML 内容渲染并导出为高清晰度移动端长图 (Retina 2x)
+    使用 Playwright 将 HTML 内容渲染并导出为高清晰度移动端长图 (Retina 2x)。
+    返回: (输出路径或 None, 失败原因或 None，不含堆栈)。
     """
     try:
         from playwright.sync_api import sync_playwright
+    except Exception:
+        msg = "未安装 playwright 依赖包"
+        logger.warning("Could not generate long image: %s", msg)
+        return None, msg
+
+    try:
         with sync_playwright() as p:
             browser = None
-            last_err = None
             for channel in (None, "msedge", "chrome"):
                 try:
                     browser = p.chromium.launch(channel=channel) if channel else p.chromium.launch()
                     break
-                except Exception as err:
-                    last_err = err
+                except Exception:
+                    continue
             if browser is None:
-                raise RuntimeError(f"No usable Chromium/Edge/Chrome browser found: {last_err}")
+                msg = "未检测到可用的 Chromium/Edge/Chrome 浏览器（可运行 python -m playwright install chromium，或在配置中设置 report.generate_long_image: false）"
+                logger.warning("Could not generate long image via Playwright: %s", msg)
+                return None, msg
             # 640px 手机卡片标准宽度，Retina 2x 缩放，保证手机端极度清晰
             page = browser.new_page(viewport={"width": 640, "height": 800}, device_scale_factor=2)
             page.set_content(html_content, wait_until="networkidle")
             page.screenshot(path=str(output_path), full_page=True)
             browser.close()
         logger.info("Successfully generated mobile long image at %s", output_path)
-        return output_path
+        return output_path, None
     except Exception as exc:
-        logger.warning("Could not generate long image via Playwright: %s", exc)
-        return None
+        brief = str(exc).splitlines()[0][:120] if str(exc) else exc.__class__.__name__
+        logger.warning("Could not generate long image via Playwright: %s", brief)
+        return None, f"Playwright 渲染失败（{brief}）"
+
+
+def generate_long_image(html_content: str, output_path: Path) -> Optional[Path]:
+    path, _reason = generate_long_image_with_reason(html_content, output_path)
+    return path
 
 
 def send_email(
@@ -3082,9 +3509,16 @@ def send_email(
     thermometers: Optional[list[IndexThermometer]] = None,
     image_path: Optional[Path] = None,
     pool_warnings: Optional[list[str]] = None,
+    run_warnings: Optional[list[str]] = None,
 ) -> None:
     message = build_email_message(
-        config, summary, candidate_count, thermometers=thermometers, image_path=image_path, pool_warnings=pool_warnings
+        config,
+        summary,
+        candidate_count,
+        thermometers=thermometers,
+        image_path=image_path,
+        pool_warnings=pool_warnings,
+        run_warnings=run_warnings,
     )
     email_cfg = config["email"]
     timeout_sec = int(email_cfg.get("timeout_seconds", DEFAULT_SMTP_TIMEOUT_SECONDS))
@@ -3144,11 +3578,14 @@ def main() -> None:
     strategy_cfg = config.get("strategy") or {}
     dividend_threshold = float(strategy_cfg.get("dividend_yield_threshold", 0.045))
     strategy_mode = str(strategy_cfg.get("mode", "strict")).strip().lower() or "strict"
+    report_cfg = config.get("report") or {}
+    generate_long_image_enabled = bool(report_cfg.get("generate_long_image", True))
 
     try:
         with RunLock(lock_path):
             conn = connect_db(db_path)
             try:
+                run_warnings: list[str] = []
                 pool_rows = load_stock_pool(pool_path)
                 stock_basic = fetch_stock_basic()
                 symbols, pool_warnings = resolve_symbols(pool_rows, stock_basic)
@@ -3158,26 +3595,27 @@ def main() -> None:
 
                 upsert_symbols(conn, symbols)
                 for symbol in symbols:
-                    row_count = sync_symbol_history(conn, symbol.symbol_code)
+                    row_count = sync_symbol_history(
+                        conn, symbol.symbol_code, lookback_years=lookback_years, warnings_out=run_warnings
+                    )
                     if row_count == 0:
                         logger.warning("No valuation history saved for %s", symbol.symbol_code)
 
-                summary = build_summary(conn, symbols, lookback_years, threshold, dividend_threshold, strategy_mode)
-                csv_path, html_path, alerts_path = save_reports(
-                    summary,
-                    output_dir,
+                summary = build_summary(
+                    conn,
+                    symbols,
+                    lookback_years,
                     threshold,
                     dividend_threshold,
                     strategy_mode,
-                    lookback_years=lookback_years,
-                    pool_warnings=pool_warnings,
+                    warnings_out=run_warnings,
                 )
-                thermometers = fetch_market_thermometers(conn)
+                thermometers = fetch_market_thermometers(conn, warnings_out=run_warnings)
                 candidate_rows = summary[summary["is_watch_candidate"] == True] if not summary.empty else pd.DataFrame()
                 candidate_count = int(len(candidate_rows))
                 candidate_codes = candidate_rows["symbol_code"].astype(str).tolist() if not candidate_rows.empty else []
 
-                # 生成与导出移动端高清长图与卡片 HTML（先清理旧图，防止本次失败残留）
+                # 生成与导出移动端卡片 HTML 及（可选）高清长图（先清理旧图，防止本次失败残留）
                 card_image_path = output_dir / "valuation_card.png"
                 card_html_path = output_dir / "valuation_card.html"
                 if card_image_path.exists():
@@ -3185,6 +3623,7 @@ def main() -> None:
                         card_image_path.unlink()
                     except OSError as exc:
                         logger.warning("Could not remove stale card image %s: %s", card_image_path, exc)
+
                 long_image_file = None
                 try:
                     card_html, _, _ = render_email_content(
@@ -3194,25 +3633,56 @@ def main() -> None:
                         thermometers=thermometers,
                         image_path=None,
                         pool_warnings=pool_warnings,
+                        run_warnings=run_warnings,
                     )
+                    if generate_long_image_enabled:
+                        long_image_file, img_err = generate_long_image_with_reason(card_html, card_image_path)
+                        if long_image_file is None and img_err:
+                            run_warnings.append(f"长图未生成：{img_err}（HTML 报表与邮件正文不受影响，仅缺长图附件）")
+                            # 补充长图失败警告后重新渲染卡片 HTML，确保所有产物警告区一致
+                            card_html, _, _ = render_email_content(
+                                config,
+                                summary,
+                                candidate_count,
+                                thermometers=thermometers,
+                                image_path=None,
+                                pool_warnings=pool_warnings,
+                                run_warnings=run_warnings,
+                            )
                     card_html_path.write_text(card_html, encoding="utf-8")
-                    long_image_file = generate_long_image(card_html, card_image_path)
                 except Exception as exc:
+                    brief = str(exc).splitlines()[0][:120] if str(exc) else exc.__class__.__name__
                     logger.warning("Failed to prepare card HTML or long image: %s", exc)
+                    run_warnings.append(f"卡片/长图生成异常：{brief}")
+
+                csv_path, html_path, alerts_path = save_reports(
+                    summary,
+                    output_dir,
+                    threshold,
+                    dividend_threshold,
+                    strategy_mode,
+                    lookback_years=lookback_years,
+                    pool_warnings=pool_warnings,
+                    run_warnings=run_warnings,
+                )
 
                 email_enabled = bool((config.get("email") or {}).get("enabled", False))
                 should_send = email_enabled and (not args.skip_email)
-                email_skipped_idempotent = False
+                email_skipped_reason = None
                 email_error = None
                 report_date = date.today().strftime("%Y-%m-%d")
                 fingerprint = compute_email_fingerprint(report_date, candidate_codes, strategy_mode)
 
                 if should_send:
                     state = load_email_state(email_state_path)
-                    if (not args.force_email) and state.get("last_sent_fingerprint") == fingerprint:
-                        email_skipped_idempotent = True
+                    skip_now, skip_reason = should_skip_email_for_state(state, fingerprint, force_email=args.force_email)
+                    if skip_now:
+                        email_skipped_reason = skip_reason
                         should_send = False
                     else:
+                        state = mark_email_pending(
+                            email_state_path, state, fingerprint, report_date, strategy_mode, candidate_codes
+                        )
                         try:
                             send_email(
                                 config,
@@ -3221,21 +3691,16 @@ def main() -> None:
                                 thermometers=thermometers,
                                 image_path=long_image_file,
                                 pool_warnings=pool_warnings,
+                                run_warnings=run_warnings,
                             )
-                            save_email_state(
-                                email_state_path,
-                                {
-                                    "last_sent_fingerprint": fingerprint,
-                                    "report_date": report_date,
-                                    "strategy_mode": strategy_mode,
-                                    "candidates": sorted(candidate_codes),
-                                    "candidate_count": candidate_count,
-                                    "updated_at": datetime.now().isoformat(timespec="seconds"),
-                                },
+                            mark_email_sent(
+                                email_state_path, state, fingerprint, report_date, strategy_mode, candidate_codes
                             )
                         except Exception as exc:
                             email_error = exc
+                            mark_email_failed(email_state_path, state, fingerprint, str(exc))
 
+                all_warnings, _ = _merge_run_warnings(pool_warnings, run_warnings)
                 print(f"Saved CSV: {csv_path}")
                 print(f"Saved HTML: {html_path}")
                 print(f"Saved alerts: {alerts_path}")
@@ -3243,9 +3708,11 @@ def main() -> None:
                     print(f"Saved Card HTML: {card_html_path}")
                 if long_image_file and long_image_file.exists():
                     print(f"Saved Long Image: {long_image_file}")
-                if pool_warnings:
-                    print(f"Pool Warnings ({len(pool_warnings)}):")
-                    for w in pool_warnings:
+                elif not generate_long_image_enabled:
+                    print("Long Image: skipped (report.generate_long_image=false)")
+                if all_warnings:
+                    print(f"Run Warnings ({len(all_warnings)}):")
+                    for w in all_warnings:
                         print(f"  - {w}")
                 print(f"Strategy mode: {strategy_mode}")
                 print(f"Dividend threshold: {dividend_threshold:.2%}")
@@ -3257,15 +3724,16 @@ def main() -> None:
                         pe_info = f"{t.pe_ttm:.2f}" if t.pe_ttm is not None else "—"
                         pct_info = f"{t.pe_percentile:.1%}" if t.pe_percentile is not None else "—"
                         div_info = f", 股息率 {t.dividend_yield:.2%}" if t.dividend_yield is not None else ""
+                        date_info = f", 数据日 {t.data_date}" if t.data_date else ""
                         cache_parts = []
                         if t.pe_is_cached and t.pe_updated_at:
                             cache_parts.append(f"PE缓存于 {t.pe_updated_at}")
                         if t.div_is_cached and t.div_updated_at:
                             cache_parts.append(f"股息率缓存于 {t.div_updated_at}")
                         cache_info = f" ({'; '.join(cache_parts)})" if cache_parts else ""
-                        print(f"  - {t.index_name} ({t.index_code}): {temp_info} [{t.status_badge}] (PE {pe_info}, 分位 {pct_info}{div_info}){cache_info}")
-                if email_skipped_idempotent:
-                    print(f"Email already sent for current round fingerprint ({fingerprint}), skipping duplicate send")
+                        print(f"  - {t.index_name} ({t.index_code}): {temp_info} [{t.status_badge}] (PE {pe_info}, 分位 {pct_info}{div_info}{date_info}){cache_info}")
+                if email_skipped_reason:
+                    print(f"Email skipped by idempotency guard ({email_skipped_reason}); use --force-email to override")
                 elif should_send and email_error is None:
                     print(f"Email alerts sent for this run with {candidate_count} candidates (fingerprint={fingerprint})")
                 elif should_send:

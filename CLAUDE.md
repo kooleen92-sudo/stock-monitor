@@ -27,7 +27,7 @@
 
 - `monitor_stock_valuation.py`：主脚本（配置校验、文件锁、股票池核对、多源抓取、SQLite 缓存、分红与估值评估、水温计、报表/长图渲染、幂等邮件发送）
 - `test_monitor_stock_valuation.py`：纯逻辑单元测试（Python 标准库 `unittest`，零联网、固定样本）
-- `monitor_config.yaml`：运行配置（路径、10 年回看期、20% 分位阈值、`strict` 模式、4.5% 股息率阈值、SMTP 主机与环境变量名；**不含明文个人邮箱或授权码**）
+- `monitor_config.yaml`：运行配置（路径、10 年回看期、20% 分位阈值、`strict` 模式、4.5% 股息率阈值、长图开关 `report.generate_long_image`、SMTP 主机与环境变量名；**不含明文个人邮箱或授权码**）
 - `stocks.txt`：当前 15 只纯防御高股息股票池（格式：`代码 名称`）
 - `requirements.txt`：Python 直接依赖（`akshare`、`pandas`、`requests`、`pyyaml`、`playwright`）
 - `.gitignore`：忽略 `data/`、`output/`、`.claude/settings.local.json`、`.env` / `*.env` / `*.local.yaml`
@@ -106,7 +106,11 @@
 - **strict / loose 模式**：`strict` 要求主指标分位 ≤ 配置阈值（默认 20%）**且**近 410 天已实施分红股息率 ≥ 配置阈值（默认 4.5%）；`loose` 仅要求主指标达标。
 - **分红 TTM 口径**：统一如实标注为“**近 410 天已实施分红**”（取消 550 天超期兜底）；事件日优先**除权除息日**；按 `(完整报告期 YYYY-MM-DD, plan_type)` 合并修订记录，常规分红按 `(MM-DD, "regular")` 防跨年重叠，特别分红独立保留，同日同额不同事件绝不误合并；缺报告期记录通过 `record_uid` 区分同日事件并与常规分红打通 320~410 天去重。
 - **股息率历史分位**：东财 `RPT_VALUEANALYSIS_DET` 加 10 年起始日期过滤并降序（`sortTypes=-1`）取近 2500 日，每次实时重算；报表输出样本起止区间与样本数，实际跨度不足 9.5 年时如实标注实际年限（不叫 10 年分位），不足 3 年/样本过少/终点过旧返回空值。
-- **现价多源与偏差校验**：新浪批量行情（带交易所真实日期）→ 腾讯日线 `stock_zh_a_hist_tx` → 东财日线 `stock_zh_a_hist`；任一源无日期直接丢弃，与参考收盘价偏差超 `25%` 丢弃并告警；缓存分红回退时始终按新现价重算股息率。
+- **现价多源与偏差校验**：新浪批量行情（带交易所真实日期）→ 腾讯日线 `stock_zh_a_hist_tx` → 东财日线 `stock_zh_a_hist`；任一源无日期直接丢弃，与参考收盘价偏差超 `15%`（A股主板涨跌停 ±10% 叠加 5% 除权/跨日缓冲）丢弃并在报表运行警告区留痕；缓存分红回退时始终按新现价重算股息率。
+- **行业数据源与告警**：优先东财数据中心 `RPT_F10_BASIC_ORGINFO` 批量获取（`EM2016`/`INDUSTRYCSRC1`），失败时回退 `stock_individual_info_em` 与 SQLite 缓存；若仍缺失则记录日志并在“本轮运行警告”汇总提示。
+- **水温计接口兼容**：优先调用 AkShare 1.20.44+ 新接口 `index_hist_csindex` / `index_value_csindex`，旧版自动回退 `stock_zh_index_*_csindex`，按日期升序取最新记录并展示数据日期。
+- **本轮运行警告区**：报表 HTML、移动端卡片 HTML 与邮件正文统一汇总数据源降级、缓存沿用、行业缺失、未做代码名称校验、价格偏差丢弃、水温计缺失及长图未生成等事实与影响（无警告时不显示该区）。
+- **估值历史截断**：百度估值“近十年”失败回退“全部”时，入库前按回看年限窗口截断超期旧数据，并在运行警告区留痕。
 - **强制拦截闸门**：满足以下任一条件强制 `is_watch_candidate = False`：
   1. 当前主看 PE/PB ≤ 0（不跳过负值沿用旧正值）；
   2. 股利支付率 > 100%（股息陷阱）；
@@ -145,7 +149,7 @@ Windows PowerShell 持久化设置示例：
 ### 发信行为与退出码
 
 - `email.enabled=true` 且未传 `--skip-email` 时发信；先生成报表再发信，邮件失败不丢报表。
-- **幂等防重**：按 `日期 + 策略模式 + 候选代码集合` 计算指纹写入 `data/email_state.json`，同一轮次重跑不重复发送（`--force-email` 可强制重发，`--skip-email` 不写入状态文件）。
+- **幂等防重**：按 `日期 + 策略模式 + 候选代码集合` 计算指纹写入 `data/email_state.json`。发信前先落盘 `status="pending"`，发信成功后标记 `status="sent"`，失败则标记 `status="failed"` 允许重试；同指纹已 `sent` 或上次停留在 `pending`（发信后异常中断）均跳过重发（`--force-email` 可强制重发，`--skip-email` 不写入状态文件）。
 - **SMTP 超时**：默认 `15` 秒（可在配置 `email.timeout_seconds` 调整）。
 - **退出码**：`0` 正常；`2` 已有实例持有运行锁；`3` 报表已保留但邮件发送失败；`1` 其他配置或运行异常。
 - 邮件问题请分层排查：① 报表是否已生成 → ② 缺失环境变量报错 → ③ SMTP 超时/授权码/网络问题。
@@ -168,7 +172,7 @@ python monitor_stock_valuation.py --config monitor_config.yaml --pool stocks.txt
 python monitor_stock_valuation.py --config monitor_config.yaml --pool stocks.txt
 ```
 
-> 说明：Windows 本地若未下载 Playwright 独立 Chromium，脚本会自动回退本机 Edge 或 Chrome 渲染 `valuation_card.png`；Linux 环境如需长图，额外安装中文字体及 `python -m playwright install --with-deps chromium`。
+> 说明：长图生成由 `monitor_config.yaml` 中 `report.generate_long_image` 显式控制（默认 `true`）；关闭时不生成也不警告，开启但浏览器不可用时会在报表与邮件运行警告区明确提示。Windows 本地若未下载 Playwright 独立 Chromium，脚本会自动回退本机 Edge 或 Chrome 渲染 `valuation_card.png`；Linux 环境如需长图，额外安装中文字体及 `python -m playwright install --with-deps chromium`。
 
 ---
 

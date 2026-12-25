@@ -346,6 +346,191 @@ class TestStockMonitorPureLogic(unittest.TestCase):
             m.save_email_state(state_path, {"last_sent_fingerprint": fp1})
             self.assertEqual(m.load_email_state(state_path).get("last_sent_fingerprint"), fp1)
 
+    # --- 第三轮修复专项单测 ---
+    def test_csindex_new_api_columns_and_descending_dates(self):
+        hist_df = pd.DataFrame(
+            {
+                "日期": ["2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21"],
+                "收盘点位": [5200.5, 5180.0, 5150.0, 5100.0],
+                "市盈率TTM": [8.5, 9.0, 9.5, 10.0],
+            }
+        )
+        val_df = pd.DataFrame(
+            {
+                "日期": ["2026-12-24", "2026-11-27"],
+                "股息率": [4.80, 4.30],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                fake_ak = mock.MagicMock()
+                fake_ak.index_hist_csindex.return_value = hist_df
+                fake_ak.index_value_csindex.return_value = val_df
+                warnings_out: list[str] = []
+                with mock.patch.object(m, "ak", fake_ak):
+                    t = m.fetch_index_thermometer(conn, "000922", "中证红利", warnings_out=warnings_out)
+                fake_ak.index_hist_csindex.assert_called_once()
+                fake_ak.index_value_csindex.assert_called_once()
+                self.assertAlmostEqual(t.close_price, 5200.5, places=4)
+                self.assertAlmostEqual(t.pe_ttm, 8.5, places=4)
+                self.assertAlmostEqual(t.pe_percentile, 0.25, places=4)
+                self.assertAlmostEqual(t.temperature, 25.0, places=4)
+                self.assertAlmostEqual(t.dividend_yield, 0.048, places=6)
+                self.assertEqual(t.data_date, "2026-12-24")
+                self.assertEqual(warnings_out, [])
+            finally:
+                conn.close()
+
+    def test_industry_missing_logs_and_appears_in_run_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                symbols = [m.SymbolRecord(symbol_code="600036", display_name="招商银行")]
+                warnings_out: list[str] = []
+                with (
+                    mock.patch.object(m, "fetch_sina_quotes_map", return_value={"600036": (40.0, "20261225")}),
+                    mock.patch.object(m, "fetch_eastmoney_industry_map", return_value={}),
+                    mock.patch.object(m, "fetch_industry", return_value=None),
+                    mock.patch.object(m, "fetch_recent_reference_close", return_value=(40.0, "20261224", "tencent")),
+                    mock.patch.object(m, "fetch_clean_dividend_records", return_value=pd.DataFrame()),
+                    self.assertLogs(m.logger, level="WARNING") as cm,
+                ):
+                    summary = m.build_summary(conn, symbols, 10, 0.2, 0.045, "strict", warnings_out=warnings_out)
+                self.assertTrue(any("Industry data missing" in line for line in cm.output))
+                self.assertTrue(any("行业数据缺失" in w for w in warnings_out))
+
+                _, html_path, _ = m.save_reports(summary, Path(tmp), 0.2, 0.045, "strict", run_warnings=warnings_out)
+                report_html = html_path.read_text(encoding="utf-8")
+                self.assertIn("本轮运行警告", report_html)
+                self.assertIn("行业数据缺失", report_html)
+
+                email_html, email_text, _ = m.render_email_content(
+                    {"alerts": {"percentile_threshold": 0.2}, "strategy": {"dividend_yield_threshold": 0.045, "mode": "strict"}},
+                    summary,
+                    0,
+                    run_warnings=warnings_out,
+                )
+                self.assertIn("本轮运行警告", email_html)
+                self.assertIn("行业数据缺失", email_text)
+            finally:
+                conn.close()
+
+    def test_stock_basic_failure_warns_unverified_names_in_all_outputs(self):
+        pool_rows = [
+            ("招商银行", "600036", "600036 招商银行"),
+            ("大秦铁路", "601006", "601006 大秦铁路"),
+        ]
+        with self.assertLogs(m.logger, level="WARNING") as cm:
+            resolved, warnings = m.resolve_symbols(pool_rows, None)
+        self.assertEqual(len(resolved), 2)
+        self.assertTrue(any("本轮未做代码名称一致性校验" in w for w in warnings))
+        self.assertTrue(any("本轮未做代码名称一致性校验" in line for line in cm.output))
+
+        summary = pd.DataFrame([{"display_name": "招商银行", "symbol_code": "600036", "is_watch_candidate": False}])
+        with tempfile.TemporaryDirectory() as tmp:
+            _, html_path, _ = m.save_reports(summary, Path(tmp), 0.2, 0.045, "strict", pool_warnings=warnings)
+            self.assertIn("本轮未做代码名称一致性校验", html_path.read_text(encoding="utf-8"))
+
+        email_html, email_text, _ = m.render_email_content(
+            {"alerts": {"percentile_threshold": 0.2}, "strategy": {"dividend_yield_threshold": 0.045, "mode": "strict"}},
+            summary,
+            0,
+            pool_warnings=warnings,
+        )
+        self.assertIn("本轮未做代码名称一致性校验", email_html)
+        self.assertIn("本轮未做代码名称一致性校验", email_text)
+
+    def test_no_warnings_hides_warning_section_consistently(self):
+        summary = pd.DataFrame([{"display_name": "招商银行", "symbol_code": "600036", "is_watch_candidate": False}])
+        with tempfile.TemporaryDirectory() as tmp:
+            _, html_path, _ = m.save_reports(summary, Path(tmp), 0.2, 0.045, "strict")
+            self.assertNotIn("本轮运行警告", html_path.read_text(encoding="utf-8"))
+        email_html, email_text, _ = m.render_email_content(
+            {"alerts": {"percentile_threshold": 0.2}, "strategy": {"dividend_yield_threshold": 0.045, "mode": "strict"}},
+            summary,
+            0,
+        )
+        self.assertNotIn("本轮运行警告", email_html)
+        self.assertNotIn("本轮运行警告", email_text)
+
+    def test_dividend_fallback_missing_uid_keeps_both_and_warns(self):
+        ref = pd.Timestamp("2026-12-25")
+        records = [
+            (pd.Timestamp("2026-07-10"), None, "regular", 0.50, ""),
+            (pd.Timestamp("2026-07-10"), None, "regular", 0.50, ""),
+        ]
+        warnings_out: list[str] = []
+        dps = m.compute_ttm_dps_from_records(records, ref, warnings_out=warnings_out, symbol_label="600036")
+        self.assertAlmostEqual(dps, 1.00, places=6)
+        self.assertEqual(len(warnings_out), 1)
+        self.assertIn("分红去重提醒", warnings_out[0])
+
+    def test_tightened_15pct_price_deviation_rejects_and_records_warning(self):
+        self.assertEqual(m.MAX_PRICE_REFERENCE_DEVIATION, 0.15)
+        self.assertFalse(m.is_price_within_reference(11.8, 10.0))
+        self.assertTrue(m.is_price_within_reference(11.2, 10.0))
+
+        warnings_out: list[str] = []
+        with mock.patch.object(m, "fetch_recent_reference_close", return_value=(10.0, "20261224", "tencent")):
+            p, d, src = m.fetch_current_price(
+                "600036", batch_quotes={"600036": (11.8, "20261225")}, warnings_out=warnings_out
+            )
+        self.assertEqual((p, d, src), (10.0, "20261224", "tencent"))
+        self.assertTrue(any("现价偏差丢弃" in w and "15%" in w for w in warnings_out))
+
+    def test_email_pending_sent_failed_idempotency_transitions(self):
+        fp = m.compute_email_fingerprint("2026-12-25", ["600036"], "strict")
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "email_state.json"
+            # 1. 发送前写入 pending：若崩溃重跑，默认跳过防重发，--force-email 可覆盖
+            st = m.mark_email_pending(state_path, {}, fp, "2026-12-25", "strict", ["600036"])
+            skip, reason = m.should_skip_email_for_state(st, fp, force_email=False)
+            self.assertTrue(skip)
+            self.assertIn("pending_interrupted", reason)
+            skip_force, _ = m.should_skip_email_for_state(st, fp, force_email=True)
+            self.assertFalse(skip_force)
+
+            # 2. 发送失败写入 failed：下次允许重试
+            st_fail = m.mark_email_failed(state_path, st, fp, "SMTP timeout")
+            skip_after_fail, _ = m.should_skip_email_for_state(st_fail, fp, force_email=False)
+            self.assertFalse(skip_after_fail)
+
+            # 3. 发送成功写入 sent：下次跳过
+            st_sent = m.mark_email_sent(state_path, st_fail, fp, "2026-12-25", "strict", ["600036"])
+            skip_after_sent, reason_sent = m.should_skip_email_for_state(st_sent, fp, force_email=False)
+            self.assertTrue(skip_after_sent)
+            self.assertIn("sent", reason_sent)
+
+    def test_valuation_history_fallback_truncates_old_data_before_db_insert(self):
+        full_df = pd.DataFrame(
+            {
+                "date": ["2003-11-18", "2010-06-01", "2020-01-02", "2026-12-24"],
+                "value": [30.0, 20.0, 15.0, 18.0],
+            }
+        )
+
+        def fake_baidu(symbol, indicator, period):
+            if period == "近十年":
+                raise RuntimeError("timeout")
+            return full_df
+
+        warnings_out: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                with mock.patch.object(m.ak, "stock_zh_valuation_baidu", side_effect=fake_baidu):
+                    rows = m.sync_symbol_history(conn, "600900", lookback_years=10, warnings_out=warnings_out)
+                self.assertEqual(rows, 2)
+                stored = conn.execute(
+                    "SELECT trade_date FROM valuation_daily WHERE symbol_code = '600900' ORDER BY trade_date"
+                ).fetchall()
+                stored_dates = [r[0] for r in stored]
+                self.assertEqual(stored_dates, ["20200102", "20261224"])
+                self.assertTrue(any("估值历史兜底" in w and "已截断 2 条超期旧数据" in w for w in warnings_out))
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ strategy:
   mode: strict
   dividend_yield_threshold: 0.045
 
+report:
+  generate_long_image: true
+
 email:
   enabled: true
   smtp_host: smtp.qq.com
