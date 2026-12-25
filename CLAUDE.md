@@ -35,7 +35,7 @@
 
 ### 本地运行产物（已被 `.gitignore` 忽略，勿当源码编辑）
 
-- `data/valuation_cache.sqlite3`：SQLite 缓存数据库（`symbols`、`valuation_daily`、`symbol_snapshot`、`index_snapshot` 四张表）
+- `data/valuation_cache.sqlite3`：SQLite 缓存数据库（`symbols`、`valuation_daily`、`symbol_snapshot`、`index_snapshot`、`stock_basic_cache` 五张表）
 - `data/monitor.lock`：运行锁文件（防止并发进程抢占 SQLite 与输出文件）
 - `data/email_state.json`：邮件发信幂等状态（记录最近成功发送轮次的指纹；`--skip-email` 不写入）
 - **正式阅读结果**：`output/valuation_card.html` 与 `output/valuation_card.png`（移动端卡片 / 邮件正文与高清长图）
@@ -108,6 +108,7 @@
 - **股息率历史分位**：东财 `RPT_VALUEANALYSIS_DET` 加 10 年起始日期过滤并降序（`sortTypes=-1`）取近 2500 日，每次实时重算；报表输出样本起止区间与样本数，实际跨度不足 9.5 年时如实标注实际年限（不叫 10 年分位），不足 3 年/样本过少/终点过旧返回空值。
 - **现价多源与偏差校验**：新浪批量行情（带交易所真实日期）→ 腾讯日线 `stock_zh_a_hist_tx` → 东财日线 `stock_zh_a_hist`；任一源无日期直接丢弃，与参考收盘价偏差超 `15%`（A股主板涨跌停 ±10% 叠加 5% 除权/跨日缓冲）丢弃并在报表运行警告区留痕；缓存分红回退时始终按新现价重算股息率。
 - **行业数据源与告警**：优先东财数据中心 `RPT_F10_BASIC_ORGINFO` 批量获取（`EM2016`/`INDUSTRYCSRC1`），失败时回退 `stock_individual_info_em` 与 SQLite 缓存；若仍缺失则记录日志并在“本轮运行警告”汇总提示。
+- **代码名称校验兜底与缓存**：按优先级 `基础代码表实时数据（stock_info_a_code_name） > 东财数据中心实时兜底（RPT_F10_BASIC_ORGINFO，同一次请求同时返回简称与行业供后续复用） > 本地 SQLite 缓存（stock_basic_cache，90 天内有效，超期废弃并告警）` 执行一致性校验；基础代码表成功时自动刷新本地缓存；仅当全部不可用时才输出“本轮未做代码名称一致性校验”。
 - **水温计接口兼容**：优先调用 AkShare 1.20.44+ 新接口 `index_hist_csindex` / `index_value_csindex`，旧版自动回退 `stock_zh_index_*_csindex`，按日期升序取最新记录并展示数据日期。
 - **本轮运行警告区**：报表 HTML、移动端卡片 HTML 与邮件正文统一汇总数据源降级、缓存沿用、行业缺失、未做代码名称校验、价格偏差丢弃、水温计缺失及长图未生成等事实与影响（无警告时不显示该区）。
 - **估值历史截断**：百度估值“近十年”失败回退“全部”时，入库前按回看年限窗口截断超期旧数据，并在运行警告区留痕。

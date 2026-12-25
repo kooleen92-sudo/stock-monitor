@@ -531,6 +531,136 @@ class TestStockMonitorPureLogic(unittest.TestCase):
             finally:
                 conn.close()
 
+    # --- 第四轮修复专项单测：东财代码名称校验兜底 + 本地 90 天缓存 ---
+    def test_eastmoney_fallback_verifies_names_skips_mismatch_and_warns_missing(self):
+        pool_rows_clean = [
+            ("大秦铁路", "601006", "601006 大秦铁路"),
+            ("招商银行", "600036", "600036 招商银行"),
+        ]
+        orginfo_clean = {
+            "601006": {"display_name": "大秦铁路", "industry": "交通运输-公路铁路-铁路运输"},
+            "600036": {"display_name": "招商银行", "industry": "金融-银行-股份制与城商行"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value=orginfo_clean) as mock_em:
+                    sb, fb_names, fb_label, fb_note, prefetched_ind, extra_w = m.resolve_name_verification_source(
+                        conn, pool_rows_clean, None
+                    )
+                mock_em.assert_called_once_with(["601006", "600036"])
+                self.assertIsNone(sb)
+                self.assertEqual(fb_label, "东财数据中心")
+                self.assertIsNone(fb_note)
+                self.assertEqual(prefetched_ind["600036"], "金融-银行-股份制与城商行")
+                self.assertEqual(extra_w, [])
+
+                resolved, warnings = m.resolve_symbols(
+                    pool_rows_clean, sb, fallback_name_map=fb_names, fallback_source_label=fb_label, fallback_source_note=fb_note
+                )
+                self.assertEqual([r.symbol_code for r in resolved], ["601006", "600036"])
+                self.assertEqual(warnings, [])
+
+                # 含错配标的 + 查不到简称标的：错配跳过并警告，查不到简称保留并逐只警告，不出现“本轮未做代码名称一致性校验”
+                pool_rows_mixed = [
+                    ("招商银行", "600035", "600035 招商银行"),  # 故意写错：600035 实为楚天高速
+                    ("招商银行", "600036", "600036 招商银行"),
+                    ("神秘标的", "600999", "600999 神秘标的"),  # 东财未查到简称
+                ]
+                orginfo_mixed = {
+                    "600035": {"display_name": "楚天高速", "industry": "交通运输"},
+                    "600036": {"display_name": "招商银行", "industry": "金融-银行"},
+                }
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value=orginfo_mixed):
+                    sb2, fb2, lbl2, note2, _, _ = m.resolve_name_verification_source(conn, pool_rows_mixed, None)
+                resolved2, warnings2 = m.resolve_symbols(
+                    pool_rows_mixed, sb2, fallback_name_map=fb2, fallback_source_label=lbl2, fallback_source_note=note2
+                )
+                self.assertEqual([r.symbol_code for r in resolved2], ["600036", "600999"])
+                self.assertTrue(any("楚天高速" in w and "已跳过" in w for w in warnings2))
+                self.assertTrue(any("600999" in w and "未查到" in w for w in warnings2))
+                self.assertFalse(any("本轮未做代码名称一致性校验" in w for w in warnings2))
+            finally:
+                conn.close()
+
+    def test_both_basic_and_eastmoney_fail_keeps_unverified_warning(self):
+        pool_rows = [("招商银行", "600036", "600036 招商银行")]
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value={}):
+                    sb, fb, lbl, note, _, extra_w = m.resolve_name_verification_source(conn, pool_rows, None)
+                self.assertEqual(extra_w, [])
+                resolved, warnings = m.resolve_symbols(
+                    pool_rows, sb, fallback_name_map=fb, fallback_source_label=lbl, fallback_source_note=note
+                )
+                self.assertEqual([r.symbol_code for r in resolved], ["600036"])
+                self.assertTrue(any("本轮未做代码名称一致性校验" in w for w in warnings))
+            finally:
+                conn.close()
+
+    def test_stock_basic_cache_priority_and_90d_expiry(self):
+        pool_rows = [
+            ("招商银行", "600036", "600036 招商银行"),
+            ("招商银行", "600035", "600035 招商银行"),
+        ]
+        live_basic = pd.DataFrame(
+            [
+                {"symbol_code": "600036", "display_name": "招商银行"},
+                {"symbol_code": "600035", "display_name": "楚天高速"},
+            ]
+        )
+        ref_day = pd.Timestamp("2026-12-25").date()
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = m.connect_db(Path(tmp) / "test.sqlite3")
+            try:
+                # 1. 基础代码表实时成功：优先使用并写入本地缓存，不调用东财
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map") as mock_em:
+                    sb, fb, _, _, _, _ = m.resolve_name_verification_source(conn, pool_rows, live_basic, ref_today=ref_day)
+                mock_em.assert_not_called()
+                self.assertIsNotNone(sb)
+                self.assertIsNone(fb)
+
+                # 2. 基础代码表失败、东财实时成功：优先使用东财，不走本地缓存
+                em_live = {
+                    "600036": {"display_name": "招商银行", "industry": "金融-银行"},
+                    "600035": {"display_name": "楚天高速", "industry": "交通运输"},
+                }
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value=em_live):
+                    sb2, fb2, lbl2, note2, _, _ = m.resolve_name_verification_source(conn, pool_rows, None, ref_today=ref_day)
+                self.assertEqual(lbl2, "东财数据中心")
+                self.assertIsNone(note2)
+                self.assertEqual(fb2["600036"], "招商银行")
+
+                # 3. 两者均失败、本地缓存未超 90 天（10 天前）：使用缓存校验并提示更新日期
+                m.save_stock_basic_cache(conn, live_basic, updated_at="2026-12-15T10:00:00")
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value={}):
+                    sb3, fb3, lbl3, note3, _, extra3 = m.resolve_name_verification_source(conn, pool_rows, None, ref_today=ref_day)
+                self.assertEqual(lbl3, "本地缓存")
+                self.assertIn("名称校验使用本地缓存（更新于 2026-12-15）", note3)
+                self.assertEqual(extra3, [])
+                resolved3, warnings3 = m.resolve_symbols(
+                    pool_rows, sb3, fallback_name_map=fb3, fallback_source_label=lbl3, fallback_source_note=note3
+                )
+                self.assertEqual([r.symbol_code for r in resolved3], ["600036"])
+                self.assertTrue(any("名称校验使用本地缓存（更新于 2026-12-15）" in w for w in warnings3))
+                self.assertTrue(any("楚天高速" in w and "已跳过" in w for w in warnings3))
+                self.assertFalse(any("本轮未做代码名称一致性校验" in w for w in warnings3))
+
+                # 4. 两者均失败、本地缓存超过 90 天（91 天前）：视为过期不再使用，提示过期并保留未校验警告
+                m.save_stock_basic_cache(conn, live_basic, updated_at="2026-09-25T10:00:00")
+                with mock.patch.object(m, "fetch_eastmoney_orginfo_map", return_value={}):
+                    sb4, fb4, lbl4, note4, _, extra4 = m.resolve_name_verification_source(conn, pool_rows, None, ref_today=ref_day)
+                self.assertIsNone(fb4)
+                self.assertTrue(any("本地缓存已过期" in w and "90 天" in w for w in extra4))
+                resolved4, warnings4 = m.resolve_symbols(
+                    pool_rows, sb4, fallback_name_map=fb4, fallback_source_label=lbl4, fallback_source_note=note4
+                )
+                self.assertEqual(len(resolved4), 2)
+                self.assertTrue(any("本轮未做代码名称一致性校验" in w for w in warnings4))
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

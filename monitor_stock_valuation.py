@@ -26,6 +26,7 @@ EXIT_LOCK_BUSY = 2
 EXIT_EMAIL_FAILED = 3
 MAX_PRICE_REFERENCE_DEVIATION = 0.15  # 跨源与最近历史收盘价最大允许相对偏差（15%：A股主板涨跌停±10%，预留5%兼容除权除息与跨日波动）
 DEFAULT_SMTP_TIMEOUT_SECONDS = 15
+STOCK_BASIC_CACHE_MAX_AGE_DAYS = 90  # 基础代码表本地缓存最大有效期（天），超期不再用于名称校验
 
 
 @dataclass
@@ -437,6 +438,15 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stock_basic_cache (
+            symbol_code TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     ensure_snapshot_columns(conn)
     ensure_index_snapshot_columns(conn)
     conn.commit()
@@ -529,18 +539,174 @@ def _names_roughly_match(pool_name: str, official_name: str) -> bool:
     return False
 
 
+def save_stock_basic_cache(
+    conn: sqlite3.Connection,
+    stock_basic: pd.DataFrame,
+    updated_at: Optional[str] = None,
+) -> int:
+    if stock_basic is None or stock_basic.empty:
+        return 0
+    if "symbol_code" not in stock_basic.columns or "display_name" not in stock_basic.columns:
+        return 0
+    ts = updated_at or datetime.now().isoformat(timespec="seconds")
+    dedup = stock_basic.dropna(subset=["symbol_code", "display_name"]).drop_duplicates(subset=["symbol_code"])
+    payload = [
+        (str(row.symbol_code).strip(), str(row.display_name).strip(), ts)
+        for row in dedup.itertuples(index=False)
+        if str(row.symbol_code).strip() and str(row.display_name).strip()
+    ]
+    if not payload:
+        return 0
+    conn.executemany(
+        """
+        INSERT INTO stock_basic_cache (symbol_code, display_name, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(symbol_code) DO UPDATE SET
+            display_name = excluded.display_name,
+            updated_at = excluded.updated_at
+        """,
+        payload,
+    )
+    conn.commit()
+    return len(payload)
+
+
+def load_stock_basic_cache(
+    conn: sqlite3.Connection,
+    symbol_codes: Optional[list[str]] = None,
+    ref_today: Optional[date] = None,
+    max_age_days: int = STOCK_BASIC_CACHE_MAX_AGE_DAYS,
+) -> tuple[dict[str, str], Optional[str], Optional[str]]:
+    """
+    从本地 SQLite 读取基础代码表缓存。
+    返回: (valid_name_map, latest_updated_date_yyyy_mm_dd, expired_warning_or_none)
+    超过 max_age_days（默认 90 天）的记录视为过期，不返回且给出过期告警。
+    """
+    if symbol_codes:
+        placeholders = ",".join("?" for _ in symbol_codes)
+        rows = conn.execute(
+            f"SELECT symbol_code, display_name, updated_at FROM stock_basic_cache WHERE symbol_code IN ({placeholders})",
+            tuple(symbol_codes),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT symbol_code, display_name, updated_at FROM stock_basic_cache").fetchall()
+
+    if not rows:
+        return {}, None, None
+
+    today = ref_today or date.today()
+    valid_map: dict[str, str] = {}
+    valid_dates: list[date] = []
+    all_dates: list[date] = []
+
+    for code, name, updated_at in rows:
+        parsed = pd.to_datetime(str(updated_at), errors="coerce")
+        if pd.isna(parsed):
+            continue
+        upd_date = parsed.date()
+        all_dates.append(upd_date)
+        age_days = (today - upd_date).days
+        if age_days <= max_age_days:
+            valid_map[str(code).strip()] = str(name).strip()
+            valid_dates.append(upd_date)
+
+    if valid_map:
+        latest_date = max(valid_dates).strftime("%Y-%m-%d")
+        return valid_map, latest_date, None
+
+    if all_dates:
+        latest_expired = max(all_dates).strftime("%Y-%m-%d")
+        warn = f"基础代码表本地缓存已过期（更新于 {latest_expired}，超过 {max_age_days} 天），不再用于名称校验"
+        logger.warning(warn)
+        return {}, latest_expired, warn
+
+    return {}, None, None
+
+
+def resolve_name_verification_source(
+    conn: sqlite3.Connection,
+    pool_rows: list[tuple[str, Optional[str], str]],
+    stock_basic: Optional[pd.DataFrame],
+    ref_today: Optional[date] = None,
+) -> tuple[
+    Optional[pd.DataFrame],
+    Optional[dict[str, str]],
+    Optional[str],
+    Optional[str],
+    dict[str, str],
+    list[str],
+]:
+    """
+    按优先级选择代码-名称一致性校验数据源：
+    1. 基础代码表实时数据（stock_info_a_code_name）→ 顺手更新本地 SQLite 缓存
+    2. 东财数据中心实时兜底（RPT_F10_BASIC_ORGINFO 一次拉取简称+行业，行业供后续复用）
+    3. 基础代码表本地 SQLite 缓存（90 天内有效，超期废弃并告警）
+    返回: (stock_basic, fallback_name_map, fallback_source_label, fallback_source_note, prefetched_industries, extra_warnings)
+    """
+    if stock_basic is not None and not stock_basic.empty:
+        try:
+            save_stock_basic_cache(conn, stock_basic)
+        except Exception as exc:
+            logger.warning("Failed to save stock_basic_cache: %s", exc)
+        return stock_basic, None, None, None, {}, []
+
+    explicit_codes = list(dict.fromkeys(code for _, code, _ in pool_rows if code))
+    if explicit_codes:
+        orginfo_map = fetch_eastmoney_orginfo_map(explicit_codes)
+        em_name_map = {code: info["display_name"] for code, info in orginfo_map.items() if info.get("display_name")}
+        em_industry_map = {code: info["industry"] for code, info in orginfo_map.items() if info.get("industry")}
+        if em_name_map:
+            logger.info(
+                "基础代码表拉取失败，已改用东财数据中心 RPT_F10_BASIC_ORGINFO 兜底进行代码名称一致性校验（命中 %d/%d 只）",
+                len(em_name_map),
+                len(explicit_codes),
+            )
+            return None, em_name_map, "东财数据中心", None, em_industry_map, []
+
+        cache_name_map, cache_date, expired_warn = load_stock_basic_cache(
+            conn, symbol_codes=explicit_codes, ref_today=ref_today
+        )
+        if cache_name_map:
+            note = f"名称校验使用本地缓存（更新于 {cache_date}）"
+            logger.warning("基础代码表与东财兜底均不可用，%s", note)
+            return None, cache_name_map, "本地缓存", note, {}, []
+        if expired_warn:
+            return None, None, None, None, {}, [expired_warn]
+
+    return None, None, None, None, {}, []
+
+
 def resolve_symbols(
     pool_rows: list[tuple[str, Optional[str], str]],
     stock_basic: Optional[pd.DataFrame],
+    fallback_name_map: Optional[dict[str, str]] = None,
+    fallback_source_label: Optional[str] = None,
+    fallback_source_note: Optional[str] = None,
 ) -> tuple[list[SymbolRecord], list[str]]:
     resolved: list[SymbolRecord] = []
     warnings: list[str] = []
     seen_codes: dict[str, SymbolRecord] = {}
-    by_code = (
-        stock_basic.drop_duplicates(subset=["symbol_code"]).set_index("symbol_code")
-        if stock_basic is not None and not stock_basic.empty
-        else None
-    )
+    official_name_by_code: Optional[dict[str, str]] = None
+    source_desc = "基础代码表"
+
+    if stock_basic is not None and not stock_basic.empty:
+        dedup_basic = stock_basic.drop_duplicates(subset=["symbol_code"])
+        official_name_by_code = {
+            str(row.symbol_code).strip(): str(row.display_name).strip()
+            for row in dedup_basic.itertuples(index=False)
+        }
+        source_desc = "基础代码表"
+    elif fallback_name_map:
+        official_name_by_code = {
+            str(code).strip(): str(name).strip()
+            for code, name in fallback_name_map.items()
+            if str(code).strip() and str(name).strip()
+        }
+        source_desc = fallback_source_label or "东财数据中心"
+        if fallback_source_note:
+            logger.warning(fallback_source_note)
+            warnings.append(fallback_source_note)
+
     unverified_explicit_count = 0
 
     for display_name, explicit_code, source_line in pool_rows:
@@ -551,13 +717,15 @@ def resolve_symbols(
                 logger.warning(msg)
                 warnings.append(msg)
                 continue
-            if by_code is None:
+            if official_name_by_code is None:
                 unverified_explicit_count += 1
-            official_name = (
-                str(by_code.loc[explicit_code, "display_name"]).strip()
-                if by_code is not None and explicit_code in by_code.index
-                else None
-            )
+                official_name = None
+            else:
+                official_name = official_name_by_code.get(explicit_code)
+                if not official_name:
+                    msg = f"名称校验缺失：{source_line}（{source_desc}未查到代码 {explicit_code} 的官方简称，已保留标的但未完成名称核对）"
+                    logger.warning(msg)
+                    warnings.append(msg)
             if (
                 official_name
                 and display_name
@@ -605,8 +773,8 @@ def resolve_symbols(
         seen_codes[matched_code] = record
         resolved.append(record)
 
-    if by_code is None and unverified_explicit_count > 0:
-        msg = f"本轮未做代码名称一致性校验：基础代码表拉取失败，{unverified_explicit_count} 只带代码标的已按股票池配置直接解析"
+    if official_name_by_code is None and unverified_explicit_count > 0:
+        msg = f"本轮未做代码名称一致性校验：基础代码表与兜底源均不可用，{unverified_explicit_count} 只带代码标的已按股票池配置直接解析"
         logger.warning(msg)
         warnings.append(msg)
 
@@ -935,13 +1103,14 @@ def fetch_current_price(
     return None, None, "none"
 
 
-def fetch_eastmoney_industry_map(symbol_codes: list[str]) -> dict[str, str]:
+def fetch_eastmoney_orginfo_map(symbol_codes: list[str]) -> dict[str, dict[str, str]]:
     """
-    通过东财数据中心 RPT_F10_BASIC_ORGINFO 批量获取股票所属行业（较 push2 更稳定，海外云 IP 亦可用）。
+    通过东财数据中心 RPT_F10_BASIC_ORGINFO 一次批量获取股票简称与所属行业（海外云 IP 亦可用）。
+    返回: {symbol_code: {"display_name": ..., "industry": ...}}
     """
     if not symbol_codes:
         return {}
-    result: dict[str, str] = {}
+    result: dict[str, dict[str, str]] = {}
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     chunk_size = 50
     for start in range(0, len(symbol_codes), chunk_size):
@@ -949,7 +1118,7 @@ def fetch_eastmoney_industry_map(symbol_codes: list[str]) -> dict[str, str]:
         in_clause = ",".join(f'"{code}"' for code in chunk)
         params = {
             "reportName": "RPT_F10_BASIC_ORGINFO",
-            "columns": "SECURITY_CODE,EM2016,INDUSTRYCSRC1",
+            "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,EM2016,INDUSTRYCSRC1",
             "filter": f"(SECURITY_CODE in ({in_clause}))",
             "pageSize": str(chunk_size),
             "pageNumber": "1",
@@ -962,12 +1131,23 @@ def fetch_eastmoney_industry_map(symbol_codes: list[str]) -> dict[str, str]:
             items = (resp.json().get("result") or {}).get("data") or []
             for item in items:
                 code = normalize_symbol_code(item.get("SECURITY_CODE", ""))
+                if not code:
+                    continue
+                name = str(item.get("SECURITY_NAME_ABBR") or "").strip()
                 ind = str(item.get("EM2016") or item.get("INDUSTRYCSRC1") or "").strip()
-                if code and ind:
-                    result[code] = ind
+                if name or ind:
+                    result[code] = {"display_name": name, "industry": ind}
         except Exception as exc:
-            logger.warning("Eastmoney datacenter batch industry fetch failed for %d symbols: %s", len(chunk), exc)
+            logger.warning("Eastmoney datacenter batch orginfo fetch failed for %d symbols: %s", len(chunk), exc)
     return result
+
+
+def fetch_eastmoney_industry_map(symbol_codes: list[str]) -> dict[str, str]:
+    """
+    通过东财数据中心 RPT_F10_BASIC_ORGINFO 批量获取股票所属行业（较 push2 更稳定，海外云 IP 亦可用）。
+    """
+    orginfo = fetch_eastmoney_orginfo_map(symbol_codes)
+    return {code: info["industry"] for code, info in orginfo.items() if info.get("industry")}
 
 
 def fetch_industry(symbol_code: str) -> Optional[str]:
@@ -2160,13 +2340,20 @@ def build_summary(
     dividend_threshold: float,
     strategy_mode: str,
     warnings_out: Optional[list[str]] = None,
+    prefetched_industries: Optional[dict[str, str]] = None,
 ) -> pd.DataFrame:
     start_date = (date.today() - timedelta(days=lookback_years * 365 + 10)).strftime("%Y%m%d")
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows = []
     symbol_codes = [s.symbol_code for s in symbols]
     batch_quotes = fetch_sina_quotes_map(symbol_codes)
-    batch_industries = fetch_eastmoney_industry_map(symbol_codes)
+    if prefetched_industries is not None:
+        batch_industries = dict(prefetched_industries)
+        missing_codes = [c for c in symbol_codes if not batch_industries.get(c)]
+        if missing_codes:
+            batch_industries.update(fetch_eastmoney_industry_map(missing_codes))
+    else:
+        batch_industries = fetch_eastmoney_industry_map(symbol_codes)
 
     missing_industry_names: list[str] = []
     cached_industry_names: list[str] = []
@@ -3587,8 +3774,23 @@ def main() -> None:
             try:
                 run_warnings: list[str] = []
                 pool_rows = load_stock_pool(pool_path)
-                stock_basic = fetch_stock_basic()
-                symbols, pool_warnings = resolve_symbols(pool_rows, stock_basic)
+                raw_stock_basic = fetch_stock_basic()
+                (
+                    stock_basic,
+                    fallback_name_map,
+                    fallback_source_label,
+                    fallback_source_note,
+                    prefetched_industries,
+                    name_source_warnings,
+                ) = resolve_name_verification_source(conn, pool_rows, raw_stock_basic)
+                run_warnings.extend(name_source_warnings)
+                symbols, pool_warnings = resolve_symbols(
+                    pool_rows,
+                    stock_basic,
+                    fallback_name_map=fallback_name_map,
+                    fallback_source_label=fallback_source_label,
+                    fallback_source_note=fallback_source_note,
+                )
                 if not symbols:
                     warnings_text = "\n".join(f"- {w}" for w in pool_warnings)
                     raise RuntimeError(f"No valid symbols resolved from stock pool:\n{warnings_text}")
@@ -3609,6 +3811,7 @@ def main() -> None:
                     dividend_threshold,
                     strategy_mode,
                     warnings_out=run_warnings,
+                    prefetched_industries=prefetched_industries if prefetched_industries else None,
                 )
                 thermometers = fetch_market_thermometers(conn, warnings_out=run_warnings)
                 candidate_rows = summary[summary["is_watch_candidate"] == True] if not summary.empty else pd.DataFrame()
