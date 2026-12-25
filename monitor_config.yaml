@@ -1,0 +1,23 @@
+﻿akshare:
+  market: a
+
+paths:
+  data_dir: data
+  output_dir: output
+
+alerts:
+  lookback_years: 10
+  percentile_threshold: 0.20
+
+strategy:
+  mode: strict
+  dividend_yield_threshold: 0.045
+
+email:
+  enabled: true
+  smtp_host: smtp.qq.com
+  smtp_port: 465
+  use_ssl: true
+  address_env: STOCK_MONITOR_EMAIL_ADDR
+  to_addrs_env: STOCK_MONITOR_EMAIL_TO
+  password_env: STOCK_MONITOR_EMAIL_PASSWORD

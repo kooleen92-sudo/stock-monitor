@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+data/
+output/
+.claude/settings.local.json
+.env
+*.env
+*.local.yaml
